@@ -60,8 +60,11 @@ documentation.
 To build Bitcoin Core without the wallet, see [*Disable-wallet mode*](#disable-wallet-mode)
 and use `-DENABLE_WALLET=OFF` to build without the wallet and skip the SQLite dependency.
 
-Cap'n Proto is needed for IPC functionality (see [multiprocess.md](multiprocess.md)).
-Compile with `-DENABLE_IPC=OFF` if you do not need IPC functionality.
+Cap'n Proto is needed for IPC functionality (see [multiprocess.md](multiprocess.md))
+and the native Stratum Local server (see [stratum-local.md](stratum-local.md)).
+Compile with `-DENABLE_IPC=OFF` if you do not need IPC functionality, or
+`-DWITH_STRATUM_LOCAL=OFF` to disable Stratum Local (TCP support is off by
+default and can be enabled with `-DWITH_STRATUM_LOCAL_TCP=ON`).
 
 ZMQ-enabled binaries are compiled with `-DWITH_ZMQ=ON` and require libzmq.
 

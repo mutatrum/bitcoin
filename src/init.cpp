@@ -65,6 +65,9 @@
 #include <node/mining_args.h>
 #include <node/mining_types.h>
 #include <node/peerman_args.h>
+#ifdef ENABLE_STRATUM_LOCAL
+#include <node/stratum.h>
+#endif
 #include <policy/feerate.h>
 #include <policy/fees/block_policy_estimator.h>
 #include <policy/fees/estimator_args.h>
@@ -410,6 +413,13 @@ void Shutdown(NodeContext& node)
         ipc->disconnectIncoming();
     }
 
+#ifdef ENABLE_STRATUM_LOCAL
+    if (node.stratum_server) {
+        node.stratum_server->Stop();
+        node.stratum_server.reset();
+    }
+#endif
+
 #ifdef ENABLE_ZMQ
     if (g_zmq_notification_interface) {
         if (node.validation_signals) node.validation_signals->UnregisterValidationInterface(g_zmq_notification_interface.get());
@@ -751,6 +761,23 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     if (can_listen_ipc) {
         argsman.AddArg("-ipcbind=<address>", "Bind to Unix socket address and listen for incoming connections. Valid address values are \"unix\" to listen on the default path, <datadir>/node.sock, or \"unix:/custom/path\" to specify a custom path. Can be specified multiple times to listen on multiple paths. Default behavior is not to listen on any path. If relative paths are specified, they are interpreted relative to the network data directory. If paths include any parent directory components and the parent directories do not exist, they will be created. Enabling this gives local processes that can access the socket unauthenticated RPC access, so it's important to choose a path with secure permissions if customizing this.", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
     }
+#ifdef ENABLE_STRATUM_LOCAL
+#ifdef ENABLE_STRATUM_LOCAL_TCP
+    argsman.AddArg("-stratumbind=<address>", "Bind a Stratum Local server socket (stratum-local+unix:// or stratum-local://). Valid values are \"unix\" (<datadir>/stratum.sock), \"unix:/custom/path\", or \"host[:port]\" (default port: 3332). Can be specified multiple times.", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+#else
+    argsman.AddArg("-stratumbind=<address>", "Bind a Stratum Local Unix domain socket (stratum-local+unix://). Valid values are \"unix\" (<datadir>/stratum.sock) or \"unix:/custom/path\". Can be specified multiple times. Rebuild with -DWITH_STRATUM_LOCAL_TCP=ON for TCP support.", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+#endif
+    argsman.AddArg("-stratumidentity=<name>", "Server identity label advertised in Stratum Local RegisterResponse (default: bitcoin-node)", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratumgraffiti=<text>", "Optional template graffiti bytes included in Stratum Local MiningJob.templateGraffiti (max 98 bytes)", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratumpayout=<addr[:spec]>", "Server-managed payout destination rule (repeatable). Optional share suffix: <N>%, <N>bps, or <N>ppm (default: 100%). Rules summing to 100% set unallocatedSats=0.", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratummaxreservedweight=<wu>", strprintf("Ceiling for dynamic Stratum Local coinbase weight reservation in WU (default: %u, min: %u)", node::STRATUM_DEFAULT_MAX_RESERVED_WEIGHT, MINIMUM_BLOCK_RESERVED_WEIGHT), ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratumversionmask=<hex>", strprintf("Allowed block header nVersion rolling bits in hex or decimal (default: 0x%08x, BIP 323)", node::STRATUM_DEFAULT_VERSION_MASK), ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratumfeethreshold=<sats>", strprintf("Mempool fee increase in satoshis to trigger an immediate template refresh (default: %d, 0 to disable)", node::STRATUM_DEFAULT_FEE_THRESHOLD), ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratumtemplateinterval=<sec>", strprintf("Template refresh cadence in seconds (default: %u, range: 5..60)", node::STRATUM_DEFAULT_TEMPLATE_INTERVAL_SECS), ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratumvalcachesize=<n>", strprintf("Maximum consensus pre-validation cache entries (default: %u)", node::STRATUM_DEFAULT_VAL_CACHE_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratummaxconnections=<n>", "Maximum concurrent Stratum Local client connections (default: 0 = auto-capped below RLIMIT_NOFILE)", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratumallowunallocated", "Permit Stratum Local shares that leave part of unallocatedSats unclaimed (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+#endif
 
 #if HAVE_DECL_FORK
     argsman.AddArg("-daemon", strprintf("Run in the background as a daemon and accept commands (default: %d)", DEFAULT_DAEMON), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
@@ -2420,6 +2447,41 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     }, DUMP_BANS_INTERVAL);
 
     if (node.peerman) node.peerman->StartScheduledTasks(scheduler);
+
+#ifdef ENABLE_STRATUM_LOCAL
+    if (const auto stratum_binds = args.GetArgs("-stratumbind"); !stratum_binds.empty()) {
+        node::StratumOptions stratum_opts;
+        stratum_opts.bind_addresses = stratum_binds;
+        stratum_opts.payout_specs = args.GetArgs("-stratumpayout");
+        stratum_opts.server_identity = args.GetArg("-stratumidentity", "bitcoin-node");
+        stratum_opts.template_graffiti = args.GetArg("-stratumgraffiti", "");
+        stratum_opts.max_reserved_weight = static_cast<uint64_t>(
+            std::max<int64_t>(0, args.GetIntArg("-stratummaxreservedweight", node::STRATUM_DEFAULT_MAX_RESERVED_WEIGHT)));
+        if (const auto mask_str = args.GetArg("-stratumversionmask")) {
+            char* endptr{nullptr};
+            errno = 0;
+            const unsigned long parsed{std::strtoul(mask_str->c_str(), &endptr, 0)};
+            if (errno != 0 || endptr == mask_str->c_str() || *endptr != '\0' || parsed > std::numeric_limits<uint32_t>::max()) {
+                return InitError(Untranslated(strprintf("Invalid -stratumversionmask value '%s'", *mask_str)));
+            }
+            stratum_opts.version_mask = static_cast<uint32_t>(parsed);
+        }
+        stratum_opts.fee_threshold = args.GetIntArg("-stratumfeethreshold", node::STRATUM_DEFAULT_FEE_THRESHOLD);
+        stratum_opts.template_interval_secs = static_cast<uint32_t>(
+            std::max<int64_t>(0, args.GetIntArg("-stratumtemplateinterval", node::STRATUM_DEFAULT_TEMPLATE_INTERVAL_SECS)));
+        stratum_opts.val_cache_size = static_cast<size_t>(
+            std::max<int64_t>(0, args.GetIntArg("-stratumvalcachesize", node::STRATUM_DEFAULT_VAL_CACHE_SIZE)));
+        stratum_opts.max_connections = static_cast<size_t>(
+            std::max<int64_t>(0, args.GetIntArg("-stratummaxconnections", 0)));
+        stratum_opts.allow_unallocated = args.GetBoolArg("-stratumallowunallocated", false);
+        node.stratum_server = std::make_unique<node::StratumServer>(node, std::move(stratum_opts));
+        std::string stratum_err;
+        if (!node.stratum_server->Start(stratum_err)) {
+            node.stratum_server.reset();
+            return InitError(Untranslated(strprintf("Unable to start Stratum Local server: %s", stratum_err)));
+        }
+    }
+#endif
 
 #if HAVE_SYSTEM
     StartupNotify(args);
