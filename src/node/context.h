@@ -44,6 +44,7 @@ class SignalInterrupt;
 
 namespace node {
 class KernelNotifications;
+class StratumServer;
 class Warnings;
 
 //! NodeContext struct containing references to chain state and connection
@@ -88,6 +89,7 @@ struct NodeContext {
     //! a minimal dependency. It could be moved to the BlockTemplateCache
     //! proposed in bitcoin/bitcoin#33421.
     BlockCreateOptions mining_args;
+    std::unique_ptr<StratumServer> stratum_server;
     interfaces::WalletLoader* wallet_loader{nullptr};
     std::unique_ptr<CScheduler> scheduler;
     std::function<void()> rpc_interruption_point = [] {};

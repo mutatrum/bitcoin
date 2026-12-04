@@ -1,0 +1,113 @@
+name: Stratum Local Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*-stratum-local*'
+  workflow_dispatch:
+    inputs:
+      enable_tcp:
+        description: 'Build with -DWITH_STRATUM_LOCAL_TCP=ON (Direct Framed TCP in addition to Unix IPC)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config ccache \
+            libevent-dev libboost-dev libsqlite3-dev libzmq3-dev \
+            capnproto libcapnp-dev
+
+      - name: Configure
+        run: |
+          TCP_FLAG=OFF
+          if [ "${{ inputs.enable_tcp }}" = "true" ]; then
+            TCP_FLAG=ON
+          fi
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_IPC=ON \
+            -DWITH_STRATUM_LOCAL=ON \
+            -DWITH_STRATUM_LOCAL_TCP="${TCP_FLAG}" \
+            -DWITH_ZMQ=ON \
+            -DBUILD_GUI=OFF \
+            -DBUILD_TESTS=ON \
+            -DBUILD_BENCH=OFF
+
+      - name: Build binaries and unit tests
+        run: cmake --build build --target bitcoin bitcoin-node bitcoind bitcoin-cli test_bitcoin
+
+      - name: Run Stratum Local unit and AF_UNIX wire tests
+        run: ./build/bin/test_bitcoin --run_test=stratum_tests
+
+      - name: Package release archive
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          STAGE="bitcoin-${REF_NAME}-${ARCH}-linux-gnu"
+          mkdir -p "dist/${STAGE}/bin"
+          for bin in bitcoin bitcoin-node bitcoind bitcoin-cli; do
+            cp "build/bin/${bin}" "dist/${STAGE}/bin/${bin}"
+            strip "dist/${STAGE}/bin/${bin}"
+          done
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitcoin-stratum-local-${{ matrix.arch }}-linux-gnu
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  release:
+    name: Publish GitHub Pre-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS
+        run: |
+          cd release-files
+          cat *.sha256 > SHA256SUMS
+          rm -f *.sha256
+
+      - name: Create GitHub Pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" release-files/* \
+            --prerelease \
+            --title "${TAG}" \
+            --notes "Trial binaries for native Stratum Local IPC (\`-stratumbind=unix\`) on Bitcoin Core."

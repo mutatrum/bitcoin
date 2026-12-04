@@ -294,6 +294,32 @@ target_link_libraries(bitcoin_node
     $<TARGET_NAME_IF_EXISTS:Boost::headers>
     $<TARGET_NAME_IF_EXISTS:USDT::headers>
 )
+if(WITH_STRATUM_LOCAL)
+  find_package(CapnProto REQUIRED)
+  set(STRATUM_CAPNP_SRC ${CMAKE_CURRENT_SOURCE_DIR}/node/stratum.capnp)
+  set(STRATUM_CAPNP_HDR ${CMAKE_CURRENT_BINARY_DIR}/node/stratum.capnp.h)
+  set(STRATUM_CAPNP_CPP ${CMAKE_CURRENT_BINARY_DIR}/node/stratum.capnp.c++)
+  add_custom_command(
+    OUTPUT ${STRATUM_CAPNP_HDR} ${STRATUM_CAPNP_CPP}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/node
+    COMMAND ${CAPNP_EXECUTABLE} compile -o${CAPNPC_CXX_EXECUTABLE}:${CMAKE_CURRENT_BINARY_DIR}/node --src-prefix=${CMAKE_CURRENT_SOURCE_DIR}/node ${STRATUM_CAPNP_SRC}
+    DEPENDS ${STRATUM_CAPNP_SRC}
+    COMMENT "Generating Cap'n Proto C++ sources for node/stratum.capnp"
+    VERBATIM
+  )
+  target_sources(bitcoin_node PRIVATE
+    node/stratum.cpp
+    ${STRATUM_CAPNP_CPP}
+    ${STRATUM_CAPNP_HDR}
+  )
+  target_compile_definitions(bitcoin_node PUBLIC ENABLE_STRATUM_LOCAL=1)
+  if(WITH_STRATUM_LOCAL_TCP)
+    target_compile_definitions(bitcoin_node PUBLIC ENABLE_STRATUM_LOCAL_TCP=1)
+  endif()
+  target_include_directories(bitcoin_node PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+  target_link_libraries(bitcoin_node PUBLIC CapnProto::capnp CapnProto::kj)
+endif()
+
 if(WITH_EMBEDDED_ASMAP)
   target_compile_definitions(bitcoin_node PRIVATE ENABLE_EMBEDDED_ASMAP=1)
   include(TargetDataSources)
