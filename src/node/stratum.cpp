@@ -482,11 +482,13 @@ bool BindUnixSocket(const fs::path& path, ListenerSocket& out, std::string& erro
     ::unlink(path_str.c_str());
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, path_str.c_str(), path_str.size() + 1);
-    if (sock->Bind(reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    const mode_t old_mask{::umask(0117)};
+    const int bind_res{sock->Bind(reinterpret_cast<const sockaddr*>(&addr), sizeof(addr))};
+    ::umask(old_mask);
+    if (bind_res != 0) {
         error = strprintf("bind(%s) failed: %s", path_str, std::strerror(errno));
         return false;
     }
-    ::chmod(path_str.c_str(), 0660);
     if (sock->Listen(128) != 0) {
         error = strprintf("listen(%s) failed: %s", path_str, std::strerror(errno));
         ::unlink(path_str.c_str());
@@ -826,12 +828,7 @@ struct StratumServer::Impl {
                 template_vout_value_sum += static_cast<uint64_t>(txout.nValue);
             }
         }
-        // Maintain MiningJob invariant (templateVoutCount >= 1) even on pre-SegWit chains with no required_outputs
-        if (cached->template_outputs.empty()) {
-            cached->template_outputs.emplace_back(0, CScript{} << OP_RETURN);
-        }
-
-        // Serialize template_outputs verbatim
+        // Serialize template_outputs verbatim (may be empty on pre-SegWit chains, spec v0.4.0)
         DataStream vout_stream;
         for (const CTxOut& txout : cached->template_outputs) {
             vout_stream << txout;
@@ -904,12 +901,16 @@ struct StratumServer::Impl {
             j.setGraffitiBudget(cached->graffiti_budget);
             j.setScriptSigLen(0); // Open Mode
 
-            j.setScriptSigHead(kj::arrayPtr(cached->script_sig_head.data(), cached->script_sig_head.size()));
+            if (!cached->script_sig_head.empty()) {
+                j.setScriptSigHead(kj::arrayPtr(cached->script_sig_head.data(), cached->script_sig_head.size()));
+            }
             if (!cached->template_graffiti.empty()) {
                 j.setTemplateGraffiti(kj::arrayPtr(cached->template_graffiti.data(), cached->template_graffiti.size()));
             }
             j.setPrevHash(kj::arrayPtr(prev_hash.data(), prev_hash.size()));
-            j.setTemplateVouts(kj::arrayPtr(reinterpret_cast<const kj::byte*>(vout_stream.data()), vout_stream.size()));
+            if (!vout_stream.empty()) {
+                j.setTemplateVouts(kj::arrayPtr(reinterpret_cast<const kj::byte*>(vout_stream.data()), vout_stream.size()));
+            }
             if (!cached->merkle_path.empty()) {
                 j.setMerklePath(kj::arrayPtr(cached->merkle_path.data(), cached->merkle_path.size()));
             }
@@ -1337,6 +1338,9 @@ struct StratumServer::Impl {
             if (!reader.empty()) {
                 return send_resp(stratum::capnp::ShareStatus::REJECTED, "payout-output-size-mismatch");
             }
+        }
+        if (miner_txouts.empty() && cached->template_outputs.empty()) {
+            return send_resp(stratum::capnp::ShareStatus::REJECTED, "empty-coinbase-vouts");
         }
         if (!m_options.allow_unallocated && miner_value_sum < cached->unallocated_sats) {
             return send_resp(stratum::capnp::ShareStatus::REJECTED, "unallocated-funds-prohibited");
