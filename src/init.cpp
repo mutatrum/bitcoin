@@ -338,6 +338,13 @@ void Shutdown(NodeContext& node)
     }
     StopMapPort();
 
+#ifdef ENABLE_STRATUM_LOCAL
+    if (node.stratum_server) {
+        node.stratum_server->Stop();
+        node.stratum_server.reset();
+    }
+#endif
+
     // Because these depend on each-other, we make sure that neither can be
     // using the other before destroying them.
     if (node.peerman && node.validation_signals) node.validation_signals->UnregisterValidationInterface(node.peerman.get());
@@ -412,13 +419,6 @@ void Shutdown(NodeContext& node)
     if (interfaces::Ipc* ipc = node.init->ipc()) {
         ipc->disconnectIncoming();
     }
-
-#ifdef ENABLE_STRATUM_LOCAL
-    if (node.stratum_server) {
-        node.stratum_server->Stop();
-        node.stratum_server.reset();
-    }
-#endif
 
 #ifdef ENABLE_ZMQ
     if (g_zmq_notification_interface) {
@@ -768,7 +768,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-stratumbind=<address>", "Bind a Stratum Local Unix domain socket (stratum-local+unix://). Valid values are \"unix\" (<datadir>/stratum.sock) or \"unix:/custom/path\". Can be specified multiple times. Rebuild with -DWITH_STRATUM_LOCAL_TCP=ON for TCP support.", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
 #endif
     argsman.AddArg("-stratumidentity=<name>", "Server identity label advertised in Stratum Local RegisterResponse (default: bitcoin-node)", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
-    argsman.AddArg("-stratumgraffiti=<text>", "Optional template graffiti bytes included in Stratum Local MiningJob.templateGraffiti (max 98 bytes)", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
+    argsman.AddArg("-stratumgraffiti=<text>", "Optional template graffiti bytes included in Stratum Local MiningJob.templateGraffiti (max 91 bytes)", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
     argsman.AddArg("-stratumpayout=<addr[:spec]>", "Server-managed payout destination rule (repeatable). Optional share suffix: <N>%, <N>bps, or <N>ppm (default: 100%). Rules summing to 100% set unallocatedSats=0.", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
     argsman.AddArg("-stratummaxreservedweight=<wu>", strprintf("Ceiling for dynamic Stratum Local coinbase weight reservation in WU (default: %u, min: %u)", node::STRATUM_DEFAULT_MAX_RESERVED_WEIGHT, MINIMUM_BLOCK_RESERVED_WEIGHT), ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
     argsman.AddArg("-stratumversionmask=<hex>", strprintf("Allowed block header nVersion rolling bits in hex or decimal (default: 0x%08x, BIP 323)", node::STRATUM_DEFAULT_VERSION_MASK), ArgsManager::ALLOW_ANY, OptionsCategory::IPC);

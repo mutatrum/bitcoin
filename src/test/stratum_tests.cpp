@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -62,31 +63,44 @@ void SendMsg(int fd, capnp::MessageBuilder& builder)
     }
 }
 
-bool RecvExact(int fd, uint8_t* dst, size_t len, int timeout_ms = 5000)
+enum class RecvStatus {
+    OK,
+    CLOSED,
+    TIMEOUT,
+};
+
+RecvStatus RecvExactStatus(int fd, uint8_t* dst, size_t len, int timeout_ms = 5000)
 {
     size_t got{0};
     while (got < len) {
         pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
         const int rc{::poll(&p, 1, timeout_ms)};
-        if (rc <= 0) return false;
+        if (rc == 0) return RecvStatus::TIMEOUT;
+        if (rc < 0) return RecvStatus::CLOSED;
         const ssize_t n{::recv(fd, dst + got, len - got, 0)};
-        if (n <= 0) return false;
+        if (n <= 0) return RecvStatus::CLOSED;
         got += static_cast<size_t>(n);
     }
-    return true;
+    return RecvStatus::OK;
 }
 
-bool RecvFrame(int fd, std::vector<capnp::word>& out_words, int timeout_ms = 5000)
+RecvStatus RecvFrameStatus(int fd, std::vector<capnp::word>& out_words, int timeout_ms = 5000)
 {
     uint8_t hdr[8];
-    if (!RecvExact(fd, hdr, 8, timeout_ms)) return false;
+    const RecvStatus hdr_status{RecvExactStatus(fd, hdr, 8, timeout_ms)};
+    if (hdr_status != RecvStatus::OK) return hdr_status;
     const uint32_t seg_count_minus_1{ReadLE32(hdr)};
     const uint32_t seg0_words{ReadLE32(hdr + 4)};
     BOOST_REQUIRE_EQUAL(seg_count_minus_1, 0U);
     BOOST_REQUIRE_GT(seg0_words, 0U);
     out_words.resize(1 + seg0_words);
     std::memcpy(out_words.data(), hdr, 8);
-    return RecvExact(fd, reinterpret_cast<uint8_t*>(out_words.data() + 1), static_cast<size_t>(seg0_words) * 8, timeout_ms);
+    return RecvExactStatus(fd, reinterpret_cast<uint8_t*>(out_words.data() + 1), static_cast<size_t>(seg0_words) * 8, timeout_ms);
+}
+
+bool RecvFrame(int fd, std::vector<capnp::word>& out_words, int timeout_ms = 5000)
+{
+    return RecvFrameStatus(fd, out_words, timeout_ms) == RecvStatus::OK;
 }
 
 std::vector<uint8_t> BuildLegacyCoinbase(stratum::capnp::MiningJob::Reader job,
@@ -439,10 +453,17 @@ BOOST_AUTO_TEST_CASE(stratum_unix_wire_end_to_end)
             return prefix;
         };
         const auto first_prefix{quick_reg_and_close()};
-        // Brief pause for server thread cleanup to release prefix
-        std::this_thread::sleep_for(std::chrono::milliseconds{50});
-        const auto second_prefix{quick_reg_and_close()};
-        BOOST_CHECK(first_prefix == second_prefix);
+        // Poll until server thread cleanup releases the prefix back to the free pool
+        bool reused{false};
+        const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{2}};
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (quick_reg_and_close() == first_prefix) {
+                reused = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        BOOST_CHECK(reused);
     }
 
     // 4. End-to-end valid block solve with version rolling + dynamic coinbaseWeightNeed raise (50,000 WU)
@@ -516,7 +537,7 @@ BOOST_AUTO_TEST_CASE(stratum_unix_wire_end_to_end)
         SendMsg(fd, b);
 
         std::vector<capnp::word> words;
-        BOOST_CHECK(!RecvFrame(fd, words, /*timeout_ms=*/2000));
+        BOOST_CHECK(RecvFrameStatus(fd, words, /*timeout_ms=*/2000) == RecvStatus::CLOSED);
     }
 
     ::close(fd);
@@ -540,8 +561,42 @@ BOOST_AUTO_TEST_CASE(stratum_options_and_server_payouts)
 
     {
         node::StratumOptions o;
-        o.template_graffiti = std::string(99, 'g');
+        o.template_graffiti = std::string(92, 'g');
         expect_start_fail(std::move(o));
+    }
+    // BindUnixSocket must refuse to overwrite a regular file
+    {
+        const fs::path regular_file{fs::PathFromString(strprintf("/tmp/sl-regular-%d.txt", ::getpid()))};
+        {
+            std::ofstream ofs{regular_file.std_path()};
+            ofs << "do-not-delete";
+        }
+        node::StratumOptions o;
+        o.bind_addresses = {"unix:" + fs::PathToString(regular_file)};
+        o.wait_for_ibd = false;
+        node::StratumServer srv(m_node, std::move(o));
+        std::string err;
+        BOOST_CHECK(!srv.Start(err));
+        BOOST_CHECK(fs::exists(regular_file));
+        fs::remove(regular_file);
+    }
+    // BindUnixSocket must refuse to steal an active listening Unix socket
+    {
+        node::StratumOptions o1;
+        o1.bind_addresses = {"unix:" + fs::PathToString(sock_path)};
+        o1.wait_for_ibd = false;
+        node::StratumServer srv1(m_node, std::move(o1));
+        std::string err1;
+        BOOST_REQUIRE_MESSAGE(srv1.Start(err1), err1);
+
+        node::StratumOptions o2;
+        o2.bind_addresses = {"unix:" + fs::PathToString(sock_path)};
+        o2.wait_for_ibd = false;
+        node::StratumServer srv2(m_node, std::move(o2));
+        std::string err2;
+        BOOST_CHECK(!srv2.Start(err2));
+        BOOST_CHECK(fs::exists(sock_path));
+        srv1.Stop();
     }
     {
         node::StratumOptions o;
