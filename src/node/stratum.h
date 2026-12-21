@@ -72,6 +72,7 @@ std::optional<uint256> ComputeNextVardiffTarget(const uint256& current_target,
 //! Native Stratum Local server speaking unpacked single-segment Cap'n Proto
 //! StratumMessage streams over Unix domain sockets (stratum-local+unix://)
 //! and/or Direct Framed TCP (stratum-local://).
+#ifdef ENABLE_STRATUM_LOCAL
 class StratumServer
 {
 public:
@@ -91,6 +92,13 @@ private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
+#else
+class StratumServer
+{
+public:
+    ~StratumServer() = default;
+};
+#endif
 
 } // namespace node
 

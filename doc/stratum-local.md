@@ -49,7 +49,7 @@ All options may be passed on the command line or placed in `bitcoin.conf`:
 | --- | --- | --- |
 | `-stratumbind=<address>` | *(disabled)* | Bind a Stratum Local listener (repeatable). Valid values are `unix` (`<datadir>/stratum.sock`), `unix:/custom/path`, or `host[:port]` (default port `3332`, only when built with `-DWITH_STRATUM_LOCAL_TCP=ON`). |
 | `-stratumidentity=<name>` | `bitcoin-node` | Server identity label advertised in `RegisterResponse.serverIdentity`. |
-| `-stratumgraffiti=<text>` | *(empty)* | Optional template graffiti bytes placed in `MiningJob.templateGraffiti` (max 98 bytes). |
+| `-stratumgraffiti=<text>` | *(empty)* | Optional template graffiti bytes placed in `MiningJob.templateGraffiti` (max 91 bytes). |
 | `-stratumpayout=<addr[:spec]>` | *(none)* | Server-managed payout output rule (repeatable). Optional share suffix: `<N>%`, `<N>bps`, or `<N>ppm` (default `100%`). Rules summing to 100% set `unallocatedSats=0`. |
 | `-stratummaxreservedweight=<wu>` | `8000` | Ceiling in Weight Units (WU) for dynamic coinbase weight reservation driven by `SubmitShare.coinbaseWeightNeed` (minimum `2000`, maximum `-blockmaxweight`). |
 | `-stratumversionmask=<hex>` | `0x1fffffe0` | Allowed block header `nVersion` rolling bits in hex or decimal (default is BIP 323 bits 5..28; BIP 9 top bits 29..31 are forbidden). |

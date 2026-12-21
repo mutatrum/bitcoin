@@ -86,11 +86,17 @@ namespace {
 
 constexpr size_t MAX_USER_IDENTITY_BYTES{64};
 constexpr size_t MAX_USER_AGENT_BYTES{128};
-constexpr size_t MAX_TEMPLATE_GRAFFITI_BYTES{98};
+// Open Mode sigop wrapper: OP_3 OP_PUSHDATA1 255 ("SL\xff") per Stratum Local Section 4.1.
+constexpr std::array<uint8_t, 3> OPEN_MODE_SIGOP_WRAPPER{0x53, 0x4c, 0xff};
+constexpr size_t MAX_BIP34_HEIGHT_PUSH_BYTES{5};
+constexpr size_t MIN_SESSION_EXTRANONCE_BYTES{1};
 constexpr size_t MAX_MINER_EXTRANONCE_LEN{16};
 constexpr size_t DEFAULT_MAX_GRAFFITI_BUDGET{32};
 constexpr size_t MIN_SCRIPTSIG_LEN{2};
 constexpr size_t MAX_SCRIPTSIG_LEN{100};
+// Leave room for BIP 34 height push (up to 5B), sigop wrapper (3B), and minimum extranonce (1B) within 100B scriptSig.
+constexpr size_t MAX_TEMPLATE_GRAFFITI_BYTES{
+    MAX_SCRIPTSIG_LEN - MAX_BIP34_HEIGHT_PUSH_BYTES - OPEN_MODE_SIGOP_WRAPPER.size() - MIN_SESSION_EXTRANONCE_BYTES};
 constexpr uint32_t MAX_COINBASE_WEIGHT_NEED{MAX_BLOCK_WEIGHT};
 constexpr uint32_t HEADER_AND_MAX_TXCOUNT_WEIGHT{332}; // 320 WU header + 12 WU max txCount CompactSize
 constexpr int64_t MAX_FUTURE_SHARE_TIME_SECS{7200};
@@ -116,9 +122,6 @@ constexpr uint32_t MIN_TEMPLATE_INTERVAL_SECS{5};
 constexpr uint32_t MAX_TEMPLATE_INTERVAL_SECS{60};
 constexpr uint64_t PPM_SCALE{1'000'000};
 constexpr size_t MAX_AUTO_CONNECTIONS{65'536};
-
-// Open Mode sigop wrapper: OP_3 OP_PUSHDATA1 255 ("SL\xff") per Stratum Local Section 4.1.
-constexpr std::array<uint8_t, 3> OPEN_MODE_SIGOP_WRAPPER{0x53, 0x4c, 0xff};
 
 arith_uint256 Diff1Target()
 {
@@ -462,14 +465,58 @@ struct RetainedTarget {
 struct ListenerSocket {
     std::shared_ptr<Sock> sock;
     std::optional<fs::path> unix_path;
+    dev_t unix_dev{0};
+    ino_t unix_ino{0};
+    bool has_unix_id{false};
 };
+
+void UnlinkOwnedUnixSocket(const fs::path& path, dev_t expected_dev, ino_t expected_ino)
+{
+    const std::string path_str{fs::PathToString(path)};
+    struct stat st{};
+    if (::lstat(path_str.c_str(), &st) != 0) return;
+    if (!S_ISSOCK(st.st_mode)) return;
+    if (st.st_dev != expected_dev || st.st_ino != expected_ino) return;
+    ::unlink(path_str.c_str());
+}
 
 bool BindUnixSocket(const fs::path& path, ListenerSocket& out, std::string& error)
 {
     const std::string path_str{fs::PathToString(path)};
     sockaddr_un addr{};
-    if (path_str.size() >= sizeof(addr.sun_path)) {
-        error = strprintf("Unix socket path '%s' exceeds maximum length", path_str);
+    if (path_str.empty() || path_str.size() >= sizeof(addr.sun_path)) {
+        error = strprintf("Unix socket path '%s' is empty or exceeds maximum length", path_str);
+        return false;
+    }
+
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path_str.c_str(), path_str.size() + 1);
+
+    struct stat existing_st{};
+    if (::lstat(path_str.c_str(), &existing_st) == 0) {
+        if (!S_ISSOCK(existing_st.st_mode)) {
+            error = strprintf("Refusing to overwrite non-socket file '%s'", path_str);
+            return false;
+        }
+        auto probe{CreateSock(AF_UNIX, SOCK_STREAM, 0)};
+        if (!probe) {
+            error = strprintf("socket(AF_UNIX) probe failed: %s", std::strerror(errno));
+            return false;
+        }
+        const int probe_res{probe->Connect(reinterpret_cast<const sockaddr*>(&addr), sizeof(addr))};
+        const int probe_err{errno};
+        probe.reset();
+        if (probe_res == 0 || probe_err == EINPROGRESS || probe_err == EAGAIN || probe_err == EWOULDBLOCK) {
+            error = strprintf("Unix socket '%s' is already in use by an active listener", path_str);
+            return false;
+        }
+        if (probe_err != ECONNREFUSED) {
+            error = strprintf("Cannot probe existing Unix socket '%s': %s", path_str, std::strerror(probe_err));
+            return false;
+        }
+        UnlinkOwnedUnixSocket(path, existing_st.st_dev, existing_st.st_ino);
+    } else if (errno != ENOENT) {
+        error = strprintf("lstat(%s) failed: %s", path_str, std::strerror(errno));
         return false;
     }
 
@@ -479,9 +526,6 @@ bool BindUnixSocket(const fs::path& path, ListenerSocket& out, std::string& erro
         return false;
     }
 
-    ::unlink(path_str.c_str());
-    addr.sun_family = AF_UNIX;
-    std::memcpy(addr.sun_path, path_str.c_str(), path_str.size() + 1);
     const mode_t old_mask{::umask(0117)};
     const int bind_res{sock->Bind(reinterpret_cast<const sockaddr*>(&addr), sizeof(addr))};
     ::umask(old_mask);
@@ -489,14 +533,23 @@ bool BindUnixSocket(const fs::path& path, ListenerSocket& out, std::string& erro
         error = strprintf("bind(%s) failed: %s", path_str, std::strerror(errno));
         return false;
     }
+
+    struct stat bound_st{};
+    const bool have_bound_id{::lstat(path_str.c_str(), &bound_st) == 0 && S_ISSOCK(bound_st.st_mode)};
+
     if (sock->Listen(128) != 0) {
         error = strprintf("listen(%s) failed: %s", path_str, std::strerror(errno));
-        ::unlink(path_str.c_str());
+        if (have_bound_id) {
+            UnlinkOwnedUnixSocket(path, bound_st.st_dev, bound_st.st_ino);
+        }
         return false;
     }
 
     out.sock = std::move(sock);
     out.unix_path = path;
+    out.unix_dev = have_bound_id ? bound_st.st_dev : 0;
+    out.unix_ino = have_bound_id ? bound_st.st_ino : 0;
+    out.has_unix_id = have_bound_id;
     return true;
 }
 
@@ -592,6 +645,8 @@ struct StratumServer::Impl {
         uint64_t nominal_hash_rate{0};
 
         Mutex m_write_mutex;
+        bool m_failed GUARDED_BY(m_write_mutex){false};
+        uint32_t m_last_sent_job_id GUARDED_BY(m_write_mutex){0};
         Mutex m_target_mutex;
         std::deque<RetainedTarget> m_targets GUARDED_BY(m_target_mutex);
         std::deque<SteadyClock::time_point> m_share_times GUARDED_BY(m_target_mutex);
@@ -628,12 +683,32 @@ struct StratumServer::Impl {
             return rit == m_targets.rend() ? m_targets.end() : std::prev(rit.base());
         }
 
+        void MarkFailedLocked() EXCLUSIVE_LOCKS_REQUIRED(m_write_mutex)
+        {
+            m_failed = true;
+        }
+
+        void CloseSocket() EXCLUSIVE_LOCKS_REQUIRED(!m_write_mutex)
+        {
+            LOCK(m_write_mutex);
+            MarkFailedLocked();
+        }
+
+        bool IsFailed() EXCLUSIVE_LOCKS_REQUIRED(!m_write_mutex)
+        {
+            LOCK(m_write_mutex);
+            return m_failed;
+        }
+
         bool SendFrames(std::initializer_list<std::span<const uint8_t>> frames) EXCLUSIVE_LOCKS_REQUIRED(!m_write_mutex)
         {
-            if (!sock) return false;
             LOCK(m_write_mutex);
+            if (m_failed || !sock) return false;
             for (const auto& f : frames) {
-                if (f.empty() || !WriteAll(*sock, f)) return false;
+                if (f.empty() || !WriteAll(*sock, f)) {
+                    MarkFailedLocked();
+                    return false;
+                }
             }
             return true;
         }
@@ -641,6 +716,21 @@ struct StratumServer::Impl {
         bool SendFrame(std::span<const uint8_t> frame) EXCLUSIVE_LOCKS_REQUIRED(!m_write_mutex)
         {
             return SendFrames({frame});
+        }
+
+        bool SendJobFrame(uint32_t job_id, std::span<const uint8_t> frame) EXCLUSIVE_LOCKS_REQUIRED(!m_write_mutex)
+        {
+            LOCK(m_write_mutex);
+            if (m_failed || !sock) return false;
+            if (m_last_sent_job_id != 0 && static_cast<int32_t>(job_id - m_last_sent_job_id) <= 0) {
+                return true;
+            }
+            if (frame.empty() || !WriteAll(*sock, frame)) {
+                MarkFailedLocked();
+                return false;
+            }
+            m_last_sent_job_id = job_id;
+            return true;
         }
     };
 
@@ -657,6 +747,7 @@ struct StratumServer::Impl {
     std::atomic<bool> m_stop{false};
     std::vector<ListenerSocket> m_listeners;
 
+    Mutex m_job_publish_mutex;
     Mutex m_state_mutex;
     uint32_t m_next_slot GUARDED_BY(m_state_mutex){0};
     std::deque<std::vector<uint8_t>> m_free_prefixes GUARDED_BY(m_state_mutex);
@@ -782,7 +873,7 @@ struct StratumServer::Impl {
             }
         }
         for (const auto& s : targets) {
-            s->SendFrame(*cached->wire_frame);
+            s->SendJobFrame(cached->job_id, *cached->wire_frame);
         }
     }
 
@@ -871,6 +962,12 @@ struct StratumServer::Impl {
         cached->block_template = std::shared_ptr<CBlockTemplate>(std::move(block_template));
 
         {
+            LOCK(m_job_publish_mutex);
+            const auto current_tip{GetTip(chainman())};
+            if (!current_tip || current_tip->hash != prev_hash) {
+                return GetActiveJob();
+            }
+
             LOCK(m_state_mutex);
             uint32_t assigned_id{m_next_job_id++};
             if (assigned_id == 0) assigned_id = m_next_job_id++;
@@ -1192,18 +1289,21 @@ struct StratumServer::Impl {
             if (!session.SendFrame(target_frame)) return false;
         }
 
-        auto active{GetActiveJob()};
-        if (!active) {
-            active = BuildAndBroadcastJob();
-        }
-        if (active && active->wire_frame) {
-            if (!session.SendFrame(*active->wire_frame)) return false;
-        }
-
+        std::shared_ptr<CachedJob> active;
         {
             LOCK(m_state_mutex);
             session.registered = true;
             session.registered_at = SteadyClock::now();
+            auto it = m_jobs.find(m_active_job_id);
+            if (it != m_jobs.end()) {
+                active = it->second;
+            }
+        }
+        if (!active && !(m_options.wait_for_ibd && chainman().IsInitialBlockDownload())) {
+            active = BuildAndBroadcastJob();
+        }
+        if (active && active->wire_frame) {
+            if (!session.SendJobFrame(active->job_id, *active->wire_frame)) return false;
         }
 
         LogDebug(BCLog::IPC, "stratum: registered identity='%s' agent='%s' hashrate=%llu prefix_len=%zu\n",
@@ -1553,7 +1653,7 @@ struct StratumServer::Impl {
         std::vector<capnp::word> frame_words;
         const auto connected_at{SteadyClock::now()};
 
-        while (!m_stop.load()) {
+        while (!m_stop.load() && !session->IsFailed()) {
             std::chrono::milliseconds frame_timeout{FRAME_READ_TIMEOUT};
             if (!session->registered) {
                 const auto elapsed{SteadyClock::now() - connected_at};
@@ -1570,6 +1670,7 @@ struct StratumServer::Impl {
                     }
                 } else {
                     MaybeDroughtStepDown(*session);
+                    if (session->IsFailed()) break;
                 }
                 continue;
             }
@@ -1621,7 +1722,7 @@ struct StratumServer::Impl {
         if (!session->session_extranonce.empty()) {
             ReleasePrefix(session->session_extranonce, should_quarantine);
         }
-        session->sock.reset();
+        session->CloseSocket();
         done->store(true, std::memory_order_release);
     }
 
@@ -1810,8 +1911,8 @@ struct StratumServer::Impl {
 
         for (auto& l : m_listeners) {
             l.sock.reset();
-            if (l.unix_path) {
-                ::unlink(fs::PathToString(*l.unix_path).c_str());
+            if (l.unix_path && l.has_unix_id) {
+                UnlinkOwnedUnixSocket(*l.unix_path, l.unix_dev, l.unix_ino);
             }
         }
         m_listeners.clear();
