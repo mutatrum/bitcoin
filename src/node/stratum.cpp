@@ -76,6 +76,7 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -758,7 +759,7 @@ struct StratumServer::Impl {
     uint256 m_seen_tip GUARDED_BY(m_state_mutex);
     std::set<uint256> m_seen_shares GUARDED_BY(m_state_mutex);
     std::deque<uint256> m_seen_shares_fifo GUARDED_BY(m_state_mutex);
-    std::map<std::pair<uint32_t, uint256>, bool> m_preval_cache GUARDED_BY(m_state_mutex);
+    std::map<std::tuple<uint32_t, uint32_t, uint256>, bool> m_preval_cache GUARDED_BY(m_state_mutex);
     std::map<const void*, uint32_t> m_session_weight_needs GUARDED_BY(m_state_mutex);
     std::set<std::shared_ptr<Session>> m_sessions GUARDED_BY(m_state_mutex);
 
@@ -837,11 +838,12 @@ struct StratumServer::Impl {
         for (const auto& [_, need] : m_session_weight_needs) {
             max_need = std::max(max_need, need);
         }
-        const size_t floor_reserve{std::max<size_t>(
-            std::max<size_t>(default_reserve, MINIMUM_BLOCK_RESERVED_WEIGHT),
-            m_configured_payout_floor_wu)};
+        const size_t floor_reserve{std::min(
+            std::max<size_t>(std::max<size_t>(default_reserve, MINIMUM_BLOCK_RESERVED_WEIGHT),
+                             m_configured_payout_floor_wu),
+            max_block_weight)};
         if (max_need == 0) {
-            return std::min(floor_reserve, max_block_weight);
+            return floor_reserve;
         }
         const size_t desired{static_cast<size_t>(max_need) + HEADER_AND_MAX_TXCOUNT_WEIGHT};
         return std::clamp(desired, floor_reserve, max_block_weight);
@@ -878,8 +880,7 @@ struct StratumServer::Impl {
     }
 
     std::shared_ptr<CachedJob> RegisterAndBroadcastJob(std::unique_ptr<CBlockTemplate> block_template,
-                                                       const BlockCreateOptions& create_options,
-                                                       uint32_t height)
+                                                       const BlockCreateOptions& create_options)
     {
         auto cached{std::make_shared<CachedJob>()};
         cached->created_at = SteadyClock::now();
@@ -887,7 +888,6 @@ struct StratumServer::Impl {
         const CBlock& block{block_template->block};
         const CoinbaseTx& cb{block_template->m_coinbase_tx};
 
-        cached->height = height;
         cached->version_rolling_mask = m_options.version_mask;
         // Open Mode scriptSigHead = BIP 34 height push || sigop wrapper ("SL\xff")
         cached->script_sig_head.assign(cb.script_sig_prefix.begin(), cb.script_sig_prefix.end());
@@ -967,6 +967,13 @@ struct StratumServer::Impl {
             if (!current_tip || current_tip->hash != prev_hash) {
                 return GetActiveJob();
             }
+            const BlockCreateOptions fresh_opts{MakeCreateOptions()};
+            const size_t required_reserve{fresh_opts.block_reserved_weight.value_or(DEFAULT_BLOCK_RESERVED_WEIGHT)};
+            if (cached->reserved_weight < required_reserve) {
+                return GetActiveJob();
+            }
+            const uint32_t tip_height{static_cast<uint32_t>(current_tip->height + 1)};
+            cached->height = tip_height;
 
             LOCK(m_state_mutex);
             uint32_t assigned_id{m_next_job_id++};
@@ -990,7 +997,7 @@ struct StratumServer::Impl {
             j.setVersion(static_cast<uint32_t>(block.nVersion));
             j.setNtime(block.nTime);
             j.setNbits(block.nBits);
-            j.setHeight(height);
+            j.setHeight(tip_height);
             j.setTotalSats(total_sats);
             j.setUnallocatedSats(cached->unallocated_sats);
             j.setTxCount(tx_count);
@@ -1023,8 +1030,8 @@ struct StratumServer::Impl {
             m_active_job_id = assigned_id;
 
             auto evict_job_preval = [&](uint32_t evicted_id) EXCLUSIVE_LOCKS_REQUIRED(m_state_mutex) {
-                for (auto pit = m_preval_cache.lower_bound({evicted_id, uint256::ZERO});
-                     pit != m_preval_cache.end() && pit->first.first == evicted_id;) {
+                for (auto pit = m_preval_cache.lower_bound({evicted_id, 0U, uint256::ZERO});
+                     pit != m_preval_cache.end() && std::get<0>(pit->first) == evicted_id;) {
                     pit = m_preval_cache.erase(pit);
                 }
             };
@@ -1076,12 +1083,11 @@ struct StratumServer::Impl {
 
     std::shared_ptr<CachedJob> BuildAndBroadcastJob()
     {
-        const auto tip{GetTip(chainman())};
-        if (!tip) return nullptr;
+        if (!GetTip(chainman())) return nullptr;
         const BlockCreateOptions create_options{MakeCreateOptions()};
         auto block_template{BlockAssembler{chainman().ActiveChainstate(), m_node.mempool.get(), create_options}.CreateNewBlock()};
         if (!block_template) return nullptr;
-        return RegisterAndBroadcastJob(std::move(block_template), create_options, static_cast<uint32_t>(tip->height + 1));
+        return RegisterAndBroadcastJob(std::move(block_template), create_options);
     }
 
     void JobWatcherLoop()
@@ -1133,9 +1139,7 @@ struct StratumServer::Impl {
                 if (fresh_opts.block_reserved_weight > next_opts.block_reserved_weight) {
                     active = BuildAndBroadcastJob();
                 } else {
-                    const auto tip{GetTip(chainman())};
-                    const uint32_t next_height{tip ? static_cast<uint32_t>(tip->height + 1) : active->height};
-                    active = RegisterAndBroadcastJob(std::move(next_template), next_opts, next_height);
+                    active = RegisterAndBroadcastJob(std::move(next_template), next_opts);
                 }
             } else {
                 // Check if a reserve-driven rebuild replaced active while we waited,
@@ -1547,13 +1551,13 @@ struct StratumServer::Impl {
             }
         }
 
-        // 16. Consensus pre-validation (cached per (job_id, miner payout scriptPubKeys))
+        // 16. Consensus pre-validation (cached per (job_id, ntime, miner payout scriptPubKeys))
         const uint256 payout_key{ComputePayoutScriptKey(
             std::span<const CTxOut>{coinbase_ref->vout.data(), miner_vout_count})};
         std::optional<bool> cached_valid;
         {
             LOCK(m_state_mutex);
-            if (auto it = m_preval_cache.find({job_id, payout_key}); it != m_preval_cache.end()) {
+            if (auto it = m_preval_cache.find({job_id, share_ntime, payout_key}); it != m_preval_cache.end()) {
                 cached_valid = it->second;
             }
         }
@@ -1583,7 +1587,7 @@ struct StratumServer::Impl {
                 if (m_preval_cache.size() >= m_options.val_cache_size) {
                     m_preval_cache.erase(m_preval_cache.begin());
                 }
-                m_preval_cache.emplace(std::make_pair(job_id, payout_key), *cached_valid);
+                m_preval_cache.emplace(std::make_tuple(job_id, share_ntime, payout_key), *cached_valid);
             }
             if (!*cached_valid) {
                 LogDebug(BCLog::IPC, "stratum: consensus pre-validation failed for job %u: %s\n",
@@ -1631,7 +1635,7 @@ struct StratumServer::Impl {
                 LogWarning("stratum: block %s rejected for job %u: %s (%s)\n",
                            header_hash.GetHex(), job_id, submit_reason, submit_debug);
             }
-            block_found = true;
+            block_found = accepted;
         }
 
         // Emit SetTarget immediately before ShareResponse if vardiff retargeted (Section 5)
@@ -1794,17 +1798,26 @@ struct StratumServer::Impl {
 
                 auto session{std::make_shared<Session>()};
                 session->sock = std::move(client_sock);
+                auto done{std::make_shared<std::atomic<bool>>(false)};
                 {
                     LOCK(m_state_mutex);
                     m_sessions.insert(session);
                 }
-                auto done{std::make_shared<std::atomic<bool>>(false)};
-                {
+                try {
                     LOCK(m_threads_mutex);
+                    m_client_threads.reserve(m_client_threads.size() + 1);
                     m_client_threads.push_back(ClientThread{
                         std::thread([this, session, done]() { RunClientSession(session, done); }),
                         done,
                     });
+                } catch (const std::exception& e) {
+                    LogWarning("stratum: failed to spawn client thread: %s\n", e.what());
+                    {
+                        LOCK(m_state_mutex);
+                        m_sessions.erase(session);
+                    }
+                    session->CloseSocket();
+                    continue;
                 }
             }
         }
@@ -1855,6 +1868,12 @@ struct StratumServer::Impl {
                                               GetSizeOfCompactSize(m_payout_rules.size() + 2)) *
                                                      WITNESS_SCALE_FACTOR +
                                                  36 + 244 + HEADER_AND_MAX_TXCOUNT_WEIGHT;
+        const size_t effective_ceiling{std::min<size_t>(m_options.max_reserved_weight, node_max_weight)};
+        if (m_configured_payout_floor_wu > effective_ceiling) {
+            error = strprintf("Configured -stratumpayout outputs require %zu WU, exceeding -stratummaxreservedweight ceiling (%zu WU)",
+                              m_configured_payout_floor_wu, effective_ceiling);
+            return false;
+        }
         m_max_connections = ResolveMaxConnections(m_options.max_connections);
         m_job_retention = std::max(JOB_RETENTION, std::chrono::seconds{3 * m_options.template_interval_secs});
 

@@ -564,6 +564,12 @@ BOOST_AUTO_TEST_CASE(stratum_options_and_server_payouts)
         o.template_graffiti = std::string(92, 'g');
         expect_start_fail(std::move(o));
     }
+    // Aggregate configured payout weight exceeding max_reserved_weight ceiling must fail startup
+    {
+        node::StratumOptions o;
+        o.payout_specs.assign(100, regtest_addr + ":1%");
+        expect_start_fail(std::move(o));
+    }
     // BindUnixSocket must refuse to overwrite a regular file
     {
         const fs::path regular_file{fs::PathFromString(strprintf("/tmp/sl-regular-%d.txt", ::getpid()))};
