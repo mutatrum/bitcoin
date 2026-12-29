@@ -336,7 +336,7 @@ CMutableTransaction BuildCoinbaseTx(const CoinbaseTx& cb, std::span<const uint8_
     tx.vin[0].nSequence = cb.sequence;
     tx.vin[0].scriptSig.assign(script_sig.begin(), script_sig.end());
     if (cb.witness) {
-        tx.vin[0].scriptWitness.stack.emplace_back(cb.witness->begin(), cb.witness->end());
+        tx.vin[0].scriptWitness = CScriptWitness{{std::vector<unsigned char>(cb.witness->begin(), cb.witness->end())}};
     }
     tx.vout = std::move(vouts);
     tx.nLockTime = cb.lock_time;
